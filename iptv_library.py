@@ -39,7 +39,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 REPO = os.environ.get("IPTV_REPO", "Fudgeamin99/iptvarr")   # GitHub repo the Update button checks
 UA = "Mozilla/5.0 (IPTV Library) VLC/3.0.20"
 # Many IPTV panels use self-signed / expired certificates.
@@ -505,7 +505,7 @@ class Downloader:
         if p.get("sub_lang"):
             self.prefs["sub_lang"] = "off" if p["sub_lang"] == "off" else (lang_code(p["sub_lang"]) or "eng")
         if p.get("segments"):
-            self.prefs["segments"] = max(1, min(16, int(p["segments"])))
+            self.prefs["segments"] = max(1, min(32, int(p["segments"])))
         for k in ("keep_audio", "srt", "artwork"):
             if k in p:
                 self.prefs[k] = bool(p[k])
@@ -703,7 +703,7 @@ class Downloader:
         self._finish(j, part, dest)
 
     # ---- several connections per file (like a download manager) for providers that cap each connection
-    SEG_MIN = 8 << 20                                   # don't split pieces smaller than 8 MB
+    SEG_MIN = 4 << 20                                   # don't split pieces smaller than 4 MB
 
     def _segmented(self, j, part, dest, state_file):
         """Download one file over several connections at once. Returns False to fall back to one connection."""
@@ -1724,7 +1724,7 @@ video::cue{background:rgba(0,0,0,.72);font-size:1.05em}
     <div class="row"><label style="margin:0;white-space:nowrap" for="dlWorkers">Downloads at the same time</label>
       <select id="dlWorkers" style="width:auto"><option>1</option><option>2</option><option>3</option><option>4</option></select></div>
     <div class="row"><label style="margin:0;white-space:nowrap" for="dlSegs">Connections per download</label>
-      <select id="dlSegs" style="width:auto"><option>1</option><option>2</option><option>3</option><option>4</option><option>6</option><option>8</option><option>12</option><option>16</option></select></div>
+      <select id="dlSegs" style="width:auto"><option>1</option><option>2</option><option>3</option><option>4</option><option>6</option><option>8</option><option>12</option><option>16</option><option>24</option><option>32</option></select></div>
     <small id="connNote" class="note-c"></small>
     <div class="prefs">
       <label style="margin:0">Audio &amp; subtitles: pre-selected when a download has a choice</label>

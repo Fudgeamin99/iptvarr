@@ -120,7 +120,7 @@ The same file is also in the repo as [`docker-compose.yml`](docker-compose.yml) 
 | `IPTV_UMASK` | Permission mask for downloaded files (`000` lets every NAS user move/delete them) |
 | `IPTV_REPO` | GitHub repo the Update button checks (default `Fudgeamin99/iptvarr`) |
 
-**Download speed:** many IPTV providers cap the speed of each connection. **⬇ Downloads → Connections per download** splits
+**Download speed:** many IPTV providers cap the speed of each connection. **⬇ Downloads → Connections per download** (1–32) splits
 each file into pieces and fetches them in parallel (like a download manager), which can be several times faster, and every
 piece resumes after a restart. If the provider doesn't allow it, the download falls back to one connection.
 The panel shows how many connections your setup uses against your account's limit (**Downloads at the same time × Connections per download**,
