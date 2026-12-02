@@ -39,7 +39,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 REPO = os.environ.get("IPTV_REPO", "Fudgeamin99/iptvarr")   # GitHub repo the Update button checks
 UA = "Mozilla/5.0 (IPTV Library) VLC/3.0.20"
 # Many IPTV panels use self-signed / expired certificates.
@@ -350,7 +350,7 @@ def play_command(sess):
     return cmd
 
 
-DEFAULT_PREFS = {"audio_lang": "eng", "sub_lang": "eng", "keep_audio": False, "srt": True, "artwork": True}
+DEFAULT_PREFS = {"audio_lang": "eng", "sub_lang": "eng", "keep_audio": False, "srt": True, "artwork": True, "segments": 1}
 
 
 # ---- artwork & .nfo files so Plex / Jellyfin show the right posters and info
@@ -504,6 +504,8 @@ class Downloader:
             self.prefs["audio_lang"] = lang_code(p["audio_lang"]) or "eng"
         if p.get("sub_lang"):
             self.prefs["sub_lang"] = "off" if p["sub_lang"] == "off" else (lang_code(p["sub_lang"]) or "eng")
+        if p.get("segments"):
+            self.prefs["segments"] = max(1, min(16, int(p["segments"])))
         for k in ("keep_audio", "srt", "artwork"):
             if k in p:
                 self.prefs[k] = bool(p[k])
@@ -616,7 +618,7 @@ class Downloader:
         self.persist()
 
     def snapshot(self):
-        keep = ("id", "title", "dest", "status", "done", "total", "speed", "error", "note")
+        keep = ("id", "title", "dest", "status", "done", "total", "speed", "error", "note", "conns")
         return {"folder": str(self.folder), "movies_folder": str(self.movies), "tv_folder": str(self.tv),
                 "workers": self.max, "can_open": CAN_OPEN, "prefs": self.prefs, "ffmpeg": bool(FFMPEG and FFPROBE),
                 "ff_install": FF_INSTALL, "ff_can_install": bool(ffmpeg_installer()) and not ANDROID, "android": ANDROID,
@@ -661,6 +663,9 @@ class Downloader:
             self._artwork(j, dest)
             return
         dest.parent.mkdir(parents=True, exist_ok=True)
+        state_file = part.with_name(part.name + ".json")
+        if (self.prefs.get("segments", 1) > 1 or state_file.exists()) and self._segmented(j, part, dest, state_file):
+            return
         start = part.stat().st_size if part.exists() else 0
         headers = {"User-Agent": UA}
         if start:
@@ -696,6 +701,103 @@ class Downloader:
         if j["total"] and j["done"] < j["total"]:
             raise RuntimeError("Connection dropped - resuming")
         self._finish(j, part, dest)
+
+    # ---- several connections per file (like a download manager) for providers that cap each connection
+    SEG_MIN = 8 << 20                                   # don't split pieces smaller than 8 MB
+
+    def _segmented(self, j, part, dest, state_file):
+        """Download one file over several connections at once. Returns False to fall back to one connection."""
+        state = None
+        if state_file.exists():
+            try:
+                state = json.loads(state_file.read_text())
+                if not part.exists() or part.stat().st_size != state["size"]:
+                    state = None
+            except Exception:
+                state = None
+        if state is None:
+            state_file.unlink(missing_ok=True) if state_file.exists() else None
+            if part.exists() and part.stat().st_size:
+                return False                            # a one-connection download is half done - finish it that way
+            req = urllib.request.Request(j["url"], headers={"User-Agent": UA, "Range": "bytes=0-0"})
+            with urllib.request.urlopen(req, timeout=60, context=CTX) as r:
+                ctype = r.headers.get("Content-Type", "")
+                if "text/html" in ctype or "json" in ctype:
+                    raise RuntimeError("Server sent a web page, not a video (connection limit reached or account expired?)")
+                m = re.match(r"bytes\s+\d+-\d+/(\d+)", r.headers.get("Content-Range", ""))
+                if r.status != 206 or not m:
+                    return False                        # provider doesn't allow split downloads
+            size = int(m.group(1))
+            n = max(1, min(int(self.prefs.get("segments", 1)), size // self.SEG_MIN))
+            if n < 2:
+                return False
+            step = -(-size // n)
+            state = {"size": size, "segs": [[a, min(a + step, size) - 1, 0] for a in range(0, size, step)]}
+            with open(part, "wb") as f:
+                f.truncate(size)
+            state_file.write_text(json.dumps(state))
+        segs, lock, errors = state["segs"], threading.Lock(), []
+        j["total"], j["done"] = state["size"], sum(x[2] for x in segs)
+        j["conns"] = sum(1 for x in segs if x[2] < x[1] - x[0] + 1)
+        threads = [threading.Thread(target=self._seg_worker, args=(j, part, seg, lock, errors), daemon=True)
+                   for seg in segs if seg[2] < seg[1] - seg[0] + 1]
+        for t in threads:
+            t.start()
+        t0, b0, saved = time.time(), j["done"], time.time()
+        while any(t.is_alive() for t in threads):
+            time.sleep(0.5)
+            now = time.time()
+            if now - t0 >= 1:
+                j["speed"], t0, b0 = (j["done"] - b0) / (now - t0), now, j["done"]
+            j["conns"] = sum(1 for t in threads if t.is_alive())
+            if now - saved > 5:                         # remember progress so a restart resumes every piece
+                with lock:
+                    state_file.write_text(json.dumps(state))
+                saved = now
+        state_file.write_text(json.dumps(state))
+        j["conns"] = 0
+        if j["cancel"]:
+            raise Cancelled()
+        if errors or any(x[2] < x[1] - x[0] + 1 for x in segs):
+            e = errors[0] if errors else RuntimeError("Connection dropped - resuming")
+            raise e
+        state_file.unlink(missing_ok=True)
+        self._finish(j, part, dest)
+        return True
+
+    def _seg_worker(self, j, part, seg, lock, errors):
+        start, end = seg[0], seg[1]
+        tries = 0
+        while seg[2] < end - start + 1 and not j["cancel"] and not errors:
+            pos = start + seg[2]
+            try:
+                req = urllib.request.Request(j["url"], headers={"User-Agent": UA, "Range": f"bytes={pos}-{end}"})
+                with urllib.request.urlopen(req, timeout=60, context=CTX) as r:
+                    if r.status != 206:
+                        raise RuntimeError("The provider stopped allowing split downloads - set connections per download to 1")
+                    read = getattr(r, "read1", r.read)
+                    with open(part, "r+b") as f:
+                        f.seek(pos)
+                        while not j["cancel"]:
+                            chunk = read(1 << 18)
+                            if not chunk:
+                                break
+                            left = end - start + 1 - seg[2]
+                            chunk = chunk[:left]
+                            f.write(chunk)
+                            with lock:
+                                seg[2] += len(chunk)
+                                j["done"] += len(chunk)
+                            tries = 0
+                            if seg[2] >= end - start + 1:
+                                break
+            except Exception as e:  # noqa
+                tries += 1
+                if (isinstance(e, urllib.error.HTTPError) and e.code in (401, 403, 404)) or tries > 6:
+                    with lock:
+                        errors.append(e)
+                    return
+                time.sleep(min(15, 2 * tries))       # e.g. too many connections right now - wait and carry on
 
     def _finish(self, j, part, dest):
         """Apply the audio/subtitle choice (if FFmpeg is there), then put the file in place."""
@@ -1536,6 +1638,7 @@ video::cue{background:rgba(0,0,0,.72);font-size:1.05em}
 .setup ol{margin:0;padding-left:20px;color:#c9ccd4;display:flex;flex-direction:column;gap:4px}
 .addr{display:flex;gap:8px;align-items:center}.addr code{flex:1;min-width:0;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:9px 11px;font-size:13px;overflow:auto;white-space:nowrap}
 .setup .note{color:var(--mute);font-size:13px;margin:0}.setup .warn{color:var(--acc2);font-size:13px;margin:0}
+.note-c{color:var(--mute);font-size:12px;line-height:1.4}.note-c b{color:var(--acc2)}
 .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:var(--acc);color:#1a1205;padding:9px 16px;border-radius:8px;font-weight:600;z-index:20}
 @media (max-width:760px){
   #app{grid-template-columns:1fr;grid-template-rows:auto auto 1fr}
@@ -1618,9 +1721,11 @@ video::cue{background:rgba(0,0,0,.72);font-size:1.05em}
       <div class="row"><input id="pkNew" placeholder="New folder name"><button id="pkMake">Create</button></div>
       <div class="row"><button id="pkUse" class="pri">Use this folder</button><button id="pkCancel">Cancel</button></div>
     </div>
-    <div class="row"><label style="margin:0;white-space:nowrap">At the same time</label>
-      <select id="dlWorkers" style="width:auto"><option>1</option><option>2</option><option>3</option><option>4</option></select>
-      <small>Keep within your account's connection limit</small></div>
+    <div class="row"><label style="margin:0;white-space:nowrap" for="dlWorkers">Downloads at the same time</label>
+      <select id="dlWorkers" style="width:auto"><option>1</option><option>2</option><option>3</option><option>4</option></select></div>
+    <div class="row"><label style="margin:0;white-space:nowrap" for="dlSegs">Connections per download</label>
+      <select id="dlSegs" style="width:auto"><option>1</option><option>2</option><option>3</option><option>4</option><option>6</option><option>8</option><option>12</option><option>16</option></select></div>
+    <small id="connNote" class="note-c"></small>
     <div class="prefs">
       <label style="margin:0">Audio &amp; subtitles: pre-selected when a download has a choice</label>
       <div class="frow"><span>Audio</span><select id="pAudio" style="grid-column:span 2" aria-label="Preferred audio language"></select></div>
@@ -1668,7 +1773,7 @@ async function connectXtream(server, user, pass, remember){
   if (!d || !d.user_info || String(d.user_info.auth) !== '1') throw new Error('Login failed — check the server URL, username and password.');
   const ui = d.user_info;
   if (ui.status && ui.status !== 'Active') throw new Error('Account status: ' + ui.status);
-  S.mode = 'xtream';
+  S.mode = 'xtream'; S.maxCons = +ui.max_connections || 0;
   const exp = ui.exp_date && +ui.exp_date ? new Date(ui.exp_date*1000).toLocaleDateString() : 'never';
   $('#acct').innerHTML = `${esc(S.user)}<br>Expires ${esc(exp)} · ${esc(ui.active_cons||0)}/${esc(ui.max_connections||'?')} streams`;
   if (remember) store('iptv', {mode:'xtream', server:S.server, user:S.user, pass:S.pass});
@@ -2039,7 +2144,7 @@ function renderDl(d){
   $('#dlList').innerHTML = d.jobs.length ? d.jobs.map(j => {
     const pct = j.total ? Math.min(100, j.done / j.total * 100) : (j.status === 'done' || j.status === 'exists' ? 100 : 0);
     let line = STATUS[j.status];
-    if (j.status === 'downloading') line = `${fmtB(j.done)}${j.total ? ' of ' + fmtB(j.total) : ''}` + (j.speed ? ` · ${fmtB(j.speed)}/s` : '') + (j.speed && j.total ? ` · ${fmtT((j.total - j.done) / j.speed)} left` : '') + (j.error ? ` · retrying (${j.error})` : '');
+    if (j.status === 'downloading') line = `${fmtB(j.done)}${j.total ? ' of ' + fmtB(j.total) : ''}` + (j.speed ? ` · ${fmtB(j.speed)}/s` : '') + (j.conns > 1 ? ` · ${j.conns} connections` : '') + (j.speed && j.total ? ` · ${fmtT((j.total - j.done) / j.speed)} left` : '') + (j.error ? ` · retrying (${j.error})` : '');
     else if (j.status === 'done' || j.status === 'exists') line += ' · ' + fmtB(j.total);
     else if (j.error) line += ' · ' + j.error;
     if (j.note && j.status !== 'downloading') line += ' · ' + j.note;
@@ -2057,7 +2162,8 @@ async function pollDl(){
     if (dlOpen) fillPrefs();
     if (dlOpen) for (const [id, key] of [['#fMovies', 'movies_folder'], ['#fTv', 'tv_folder']])
       if (document.activeElement !== $(id) && !$(id).dataset.edited) $(id).value = d[key];
-    if (dlOpen) { $('#dlWorkers').value = String(d.workers); $('#dlOpen').classList.toggle('hidden', !d.can_open); }
+    if (dlOpen) { $('#dlSegs').value = String((d.prefs && d.prefs.segments) || 1); connNote(d);
+      $('#dlWorkers').value = String(d.workers); $('#dlOpen').classList.toggle('hidden', !d.can_open); }
   } catch(e) {}
   dlTimer = setTimeout(pollDl, active || dlOpen ? 1000 : 5000);
 }
@@ -2098,6 +2204,16 @@ $('#pkUse').onclick = async () => {
         input.dataset.edited = ''; toast((PK.kind === 'movie' ? 'Movies' : 'TV Shows') + ' will save to ' + PK.path); pollDl(); }
   catch(e) { toast(e.message); }
 };
+function connNote(d){
+  const per = +$('#dlSegs').value || 1, at = +$('#dlWorkers').value || 1, total = per * at, max = +S.maxCons || 0;
+  $('#connNote').innerHTML = 'More connections per download can be much faster if your provider limits each connection. '
+    + `This setup uses up to <b>${total}</b> connection${total === 1 ? '' : 's'} at once`
+    + (max ? `; your IPTV account allows <b>${max}</b>.` : '.')
+    + (max && total > max ? ' <b>That\'s more than your account allows, so the provider may refuse some of them or cut off playback on your other devices.</b>' : '')
+    + ' Watching something also uses a connection.';
+}
+$('#dlSegs').onchange = () => { connNote(); post('/api/settings', {prefs:{segments:+$('#dlSegs').value}}).then(r => { PREFS = r.prefs; toast('Saved'); }).catch(e => toast(e.message)); };
+$('#dlWorkers').addEventListener('change', () => connNote());
 $('#dlWorkers').onchange = () => post('/api/settings', {workers:+$('#dlWorkers').value}).then(pollDl);
 $('#dlOpen').onclick = () => post('/api/open-folder').catch(e => toast(e.message));
 $('#dlRetry').onclick = () => post('/api/downloads/retry', {id:'all'}).then(pollDl);
