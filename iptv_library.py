@@ -39,7 +39,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.6.1"
+VERSION = "1.7.0"
 REPO = os.environ.get("IPTV_REPO", "Fudgeamin99/iptvarr")   # GitHub repo the Update button checks
 UA = "Mozilla/5.0 (IPTV Library) VLC/3.0.20"
 # Many IPTV panels use self-signed / expired certificates.
@@ -1120,6 +1120,296 @@ def live_status():
             "in_use": STREAMS["n"]}
 
 
+# ---------------------------------------------------------------- Library sync (Jellyfin .strm)
+# Writes one tiny .strm "link" file per movie/episode in the chosen categories, named the way Jellyfin
+# expects, plus an .nfo with the TMDB ID. Nothing is downloaded: playing it asks this app, which
+# redirects Jellyfin to the provider's stream. (Plex doesn't support .strm files.)
+SYNC_FILE = Path(CONFIG_DIR) / "library_sync.json" if CONFIG_DIR else Path.home() / ".iptv_library_sync.json"
+SYNC_CACHE = SYNC_FILE.with_name(SYNC_FILE.stem + "_series.json")
+SYNC_MANIFEST = SYNC_FILE.with_name(SYNC_FILE.stem + "_files.json")
+SYNC_STATE = {"state": "idle", "phase": "", "done": 0, "total": 0, "error": "", "movies": 0, "shows": 0, "episodes": 0,
+              "added": 0, "removed": 0, "finished": 0}
+SYNC_LOCK = threading.Lock()
+
+TAGS = (r"EN|ENG|UK|US|USA|CA|AU|IE|FR|DE|GER|ES|ESP|IT|NL|PT|BR|PL|TR|AR|IN|HI|RU|JP|KR|CN|SE|SW|NO|DK|FI|GR|IR|PK|AF|EX|"
+        r"LA|LAT|LATAM|MULTI|VOD|NF|NFX|NETFLIX|AMZ|AMZN|AMAZON|PRIME|DSNP\+?|DSN\+?|D\+|DISNEY\+?|HBO|HMAX|MAX|ATV|ATVP|"
+        r"APPLE\+?|APPLETV\+?|HULU|PMNT|PARAMOUNT\+?|PCOK|PEACOCK|SKY|STAN|CRAV|CRAVE|STARZ|SHO|4K|UHD|FHD|HD|SD|HEVC|TOP|NEW|KIDS")
+TITLE_PRE = re.compile(rf"^\s*(?:(?:\[[^\]]{{1,14}}\]|\|[^|]{{1,14}}\||\((?:{TAGS})\))\s*|(?:{TAGS})(?:[-+/ ](?:{TAGS}))*\s*[-:|•▸]\s+)+", re.I)
+TITLE_POST = re.compile(r"\s*[\[(|-]?\s*(?:4K|UHD|FHD|HD|SD|HEVC|H\.?26[45]|x26[45]|2160p|1080p|720p|MULTI(?:[- ]?SUBS?)?|DUAL(?: AUDIO)?|"
+                        r"VOSTFR|SUBBED|DUBBED|NF|AMZN)\s*[\])|]?\s*$", re.I)
+
+
+def clean_title(name):
+    """Same clean-up as the page: drop IPTV tags ("NF - ", "|EN|", "[4K]"...) and split off the year."""
+    t = TITLE_PRE.sub("", str(name or ""), count=1)
+    for _ in range(4):
+        if not TITLE_POST.search(t):
+            break
+        t = TITLE_POST.sub("", t, count=1)
+    year = ""
+    m = re.search(r"\s*[(\[]?((?:19|20)\d{2})[)\]]?\s*$", t)
+    if m and m.start() > 0:
+        year, t = m.group(1), t[:m.start()]
+    t = re.sub(r"[\s\-:|.]+$", "", re.sub(r"\s+", " ", t)).strip()
+    return (t or str(name or "Untitled").strip()), year
+
+
+def year_of(v):
+    m = re.search(r"(?:19|20)\d{2}", str(v or ""))
+    return m.group(0) if m else ""
+
+
+def lib_name(t, y, tmdb):
+    return f"{t}{f' ({y})' if y else ''}{f' {{tmdb-{tmdb}}}' if tmdb else ''}"
+
+
+def tmdb_of(*vals):
+    for v in vals:
+        if re.fullmatch(r"\d+", str(v or "")):
+            return str(v)
+    return ""
+
+
+def load_sync():
+    try:
+        d = json.loads(SYNC_FILE.read_text())
+    except Exception:
+        d = {}
+    d.setdefault("enabled", False)
+    d.setdefault("source", None)
+    d.setdefault("base_url", "")
+    d.setdefault("folder", "")
+    d.setdefault("movie_cats", [])
+    d.setdefault("series_cats", [])
+    d.setdefault("all_movies", False)
+    d.setdefault("all_series", False)
+    d.setdefault("every_hours", 12)
+    d.setdefault("last_run", 0)
+    return d
+
+
+SYNC = load_sync()
+
+
+def save_sync():
+    tmp = SYNC_FILE.with_name(SYNC_FILE.name + ".tmp")
+    tmp.write_text(json.dumps(SYNC, indent=1))
+    try:
+        os.chmod(tmp, 0o600)                            # holds your IPTV login
+    except OSError:
+        pass
+    os.replace(tmp, SYNC_FILE)
+
+
+def sync_source(source):
+    if not isinstance(source, dict):
+        raise ValueError("Missing IPTV account")
+    if source.get("type") == "xtream":
+        src = {"type": "xtream", "server": normalize_server(source.get("server")),
+               "user": str(source.get("user") or ""), "pass": str(source.get("pass") or "")}
+        if not src["user"] or not src["pass"]:
+            raise ValueError("Missing IPTV username or password")
+        return src
+    if source.get("type") == "m3u" and str(source.get("url", "")).startswith(("http://", "https://")):
+        return {"type": "m3u", "url": source["url"]}
+    raise ValueError("Unknown IPTV account type")
+
+
+def xtream_api(src, action, **extra):
+    q = {"username": src["user"], "password": src["pass"], "action": action, **extra}
+    return json.loads(fetch(src["server"] + "/player_api.php?" + urllib.parse.urlencode(q), timeout=300))
+
+
+def vod_redirect_url(kind, sid, ext):
+    src = SYNC.get("source") or {}
+    if src.get("type") != "xtream":
+        return None
+    q = urllib.parse.quote
+    return f"{src['server']}/{'movie' if kind == 'movie' else 'series'}/{q(src['user'])}/{q(src['pass'])}/{sid}.{ext}"
+
+
+def write_if_changed(path, text, written):
+    written.add(str(path))
+    try:
+        if path.exists() and path.read_text(encoding="utf-8") == text:
+            return False
+    except OSError:
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return True
+
+
+def small_nfo(tag, title, year=None, tmdb=None, extra=()):
+    root = ET.Element(tag)
+    ET.SubElement(root, "title").text = title
+    if year:
+        ET.SubElement(root, "year").text = str(year)
+    for k, v in extra:
+        if v not in (None, ""):
+            ET.SubElement(root, k).text = str(v)
+    if tmdb:
+        ET.SubElement(root, "uniqueid", {"type": "tmdb", "default": "true"}).text = tmdb
+        ET.SubElement(root, "tmdbid").text = tmdb
+    return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
+
+
+def run_library_sync():
+    if not SYNC_LOCK.acquire(blocking=False):
+        return                                          # already running
+    try:
+        _run_library_sync()
+    except Exception as e:  # noqa
+        SYNC_STATE.update(state="failed", error=str(e)[:300])
+    finally:
+        SYNC_LOCK.release()
+
+
+def _run_library_sync():
+    src, base = SYNC.get("source"), SYNC.get("base_url", "").rstrip("/")
+    root = Path(SYNC.get("folder") or "")
+    if not (src and SYNC.get("folder")):
+        raise RuntimeError("Library sync isn't set up")
+    SYNC_STATE.update(state="running", phase="Getting the catalogue", done=0, total=0, error="", added=0, removed=0)
+    written, added = set(), 0
+    movie_cats, series_cats = set(map(str, SYNC["movie_cats"])), set(map(str, SYNC["series_cats"]))
+    root.mkdir(parents=True, exist_ok=True)
+    movies, shows = [], []                              # normalised lists
+    if src["type"] == "xtream":
+        if SYNC["all_movies"] or movie_cats:
+            for m in xtream_api(src, "get_vod_streams") or []:
+                if SYNC["all_movies"] or str(m.get("category_id")) in movie_cats:
+                    movies.append({"name": m.get("name") or "", "ext": m.get("container_extension") or "mp4",
+                                   "url": f"{base}/vod/movie/{m.get('stream_id')}.{m.get('container_extension') or 'mp4'}",
+                                   "tmdb": tmdb_of(m.get("tmdb"), m.get("tmdb_id")), "year": year_of(m.get("year") or m.get("release_date"))})
+        if SYNC["all_series"] or series_cats:
+            for sh in xtream_api(src, "get_series") or []:
+                if SYNC["all_series"] or str(sh.get("category_id")) in series_cats:
+                    shows.append({"id": str(sh.get("series_id")), "name": sh.get("name") or "", "modified": str(sh.get("last_modified") or ""),
+                                  "tmdb": tmdb_of(sh.get("tmdb"), sh.get("tmdb_id")), "year": year_of(sh.get("releaseDate") or sh.get("release_date"))})
+    else:
+        pl = parse_m3u(fetch(src["url"], timeout=300).decode("utf-8", "replace"))
+        if SYNC["all_movies"] or movie_cats:
+            movies = [{"name": m["name"], "url": m["url"], "ext": (re.search(r"\.([a-z0-9]{2,5})$", urllib.parse.urlsplit(m["url"]).path, re.I) or [None, "mp4"])[1],
+                       "tmdb": "", "year": ""} for m in pl["movies"] if SYNC["all_movies"] or m["group"] in movie_cats]
+        if SYNC["all_series"] or series_cats:
+            for sh in pl["series"]:
+                if SYNC["all_series"] or sh["group"] in series_cats:
+                    eps = [{"season": int(se), "num": e["num"], "title": e["title"], "url": e["url"],
+                            "ext": (re.search(r"\.([a-z0-9]{2,5})$", urllib.parse.urlsplit(e["url"]).path, re.I) or [None, "mp4"])[1]}
+                           for se, lst in sh["seasons"].items() for e in lst]
+                    shows.append({"id": "", "name": sh["name"], "tmdb": "", "year": "", "episodes": eps})
+    SYNC_STATE.update(total=len(movies) + len(shows), movies=len(movies), shows=len(shows))
+
+    # movies
+    SYNC_STATE["phase"] = "Writing movies"
+    for m in movies:
+        t, y = clean_title(m["name"])
+        y = m["year"] or y
+        folder = root / "Movies" / clean_segment(lib_name(t, y, m["tmdb"]))
+        stem = clean_segment(f"{t}{f' ({y})' if y else ''}")
+        added += write_if_changed(folder / f"{stem}.strm", m["url"] + "\n", written)
+        write_if_changed(folder / f"{stem}.nfo", small_nfo("movie", t, y, m["tmdb"]), written)
+        SYNC_STATE["done"] += 1
+
+    # shows: episode lists are cached and only re-fetched when the provider says the show changed
+    SYNC_STATE["phase"] = "Writing TV shows"
+    try:
+        cache = json.loads(SYNC_CACHE.read_text())
+    except Exception:
+        cache = {}
+    new_cache, episodes = {}, 0
+    for sh in shows:
+        eps = sh.get("episodes")
+        if eps is None:                                 # Xtream: one request per show, slowly, to be gentle
+            c = cache.get(sh["id"])
+            if c and c.get("modified") == sh["modified"] and sh["modified"]:
+                eps, info = c["episodes"], c.get("info", {})
+            else:
+                try:
+                    d = xtream_api(src, "get_series_info", series_id=sh["id"])
+                except Exception:
+                    d = None
+                if not isinstance(d, dict):
+                    if c:
+                        eps, info = c["episodes"], c.get("info", {})
+                    else:
+                        SYNC_STATE["done"] += 1
+                        continue
+                else:
+                    raw = d.get("episodes") or {}
+                    if isinstance(raw, list):
+                        raw = {str(e.get("season")): [e] for e in raw}
+                    eps = [{"season": int(se) if str(se).isdigit() else int(e.get("season") or 1), "num": int(e.get("episode_num") or 0),
+                            "title": e.get("title") or "", "id": str(e.get("id")), "ext": e.get("container_extension") or "mp4"}
+                           for se, lst in raw.items() for e in (lst or []) if isinstance(e, dict)]
+                    inf = d.get("info") or {}
+                    info = {"tmdb": tmdb_of(inf.get("tmdb"), inf.get("tmdb_id")), "year": year_of(inf.get("releaseDate") or inf.get("release_date")),
+                            "plot": inf.get("plot") or ""}
+                    time.sleep(0.3)
+            new_cache[sh["id"]] = {"modified": sh["modified"], "episodes": eps, "info": info}
+            sh["tmdb"] = sh["tmdb"] or info.get("tmdb", "")
+            sh["year"] = sh["year"] or info.get("year", "")
+            for e in eps:
+                e["url"] = f"{base}/vod/series/{e['id']}.{e['ext']}"
+        t, y = clean_title(sh["name"])
+        y = sh["year"] or y
+        show_dir = root / "TV Shows" / clean_segment(lib_name(t, y, sh["tmdb"]))
+        write_if_changed(show_dir / "tvshow.nfo", small_nfo("tvshow", t, y, sh["tmdb"]), written)
+        for e in eps:
+            tag = f"S{e['season']:02d}E{e['num']:02d}"
+            et = str(e.get("title") or "")
+            after = re.search(r"S\d+\s*E\d+\s*[-:.]?\s*(.*)$", et, re.I)
+            et = clean_title(after.group(1) if after else et)[0]
+            good = et and not re.fullmatch(r"(Episode|Ep\.?|Épisode|Capítulo)\s*\d+", et, re.I) and et.lower() != t.lower()
+            stem = clean_segment(f"{t}{f' ({y})' if y else ''} - {tag}{f' - {et}' if good else ''}")
+            sdir = show_dir / f"Season {e['season']:02d}"
+            added += write_if_changed(sdir / f"{stem}.strm", e["url"] + "\n", written)
+            episodes += 1
+        SYNC_STATE["done"] += 1
+    if src["type"] == "xtream":
+        SYNC_CACHE.write_text(json.dumps(new_cache))
+
+    # remove links for titles the provider (or you) dropped - only files this sync wrote
+    SYNC_STATE["phase"] = "Tidying up"
+    try:
+        old = set(json.loads(SYNC_MANIFEST.read_text()))
+    except Exception:
+        old = set()
+    removed = 0
+    for f in old - written:
+        fp = Path(f)
+        if fp.suffix in (".strm", ".nfo") and root in fp.parents and fp.exists():
+            fp.unlink()
+            removed += fp.suffix == ".strm"
+            d = fp.parent
+            while d != root and root in d.parents:
+                try:
+                    d.rmdir()                           # only if empty
+                except OSError:
+                    break
+                d = d.parent
+    SYNC_MANIFEST.write_text(json.dumps(sorted(written)))
+    SYNC["last_run"] = time.time()
+    save_sync()
+    SYNC_STATE.update(state="done", phase="", episodes=episodes, added=added, removed=removed, finished=time.time())
+
+
+def sync_scheduler():
+    while True:
+        time.sleep(300)
+        if SYNC.get("enabled") and time.time() - (SYNC.get("last_run") or 0) > float(SYNC.get("every_hours") or 12) * 3600:
+            run_library_sync()
+
+
+def sync_status():
+    src = SYNC.get("source") or {}
+    d = {k: SYNC[k] for k in ("enabled", "base_url", "folder", "movie_cats", "series_cats", "all_movies", "all_series",
+                              "every_hours", "last_run")}
+    d.update(source_type=src.get("type"), user=src.get("user", ""), state=SYNC_STATE)
+    return d
+
+
 DL = None  # set in main()
 
 
@@ -1278,6 +1568,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         u = urllib.parse.urlsplit(self.path)
+        m = re.fullmatch(r"/vod/(movie|series)/(\d+)\.([A-Za-z0-9]{2,5})", u.path)
+        if m:                                           # Jellyfin playing a synced .strm link
+            target = vod_redirect_url(m.group(1), m.group(2), m.group(3))
+            if not target:
+                return self.send(404, {"error": "Library sync isn't set up"})
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if u.path in TUNER_PATHS or u.path.startswith("/live/"):
             try:
                 return self.tuner(u.path)
@@ -1332,6 +1632,8 @@ class Handler(BaseHTTPRequestHandler):
                     except OSError:
                         return self.send(200, "WEBVTT\n", "text/vtt")
                 return self.play_video(sess)
+            if u.path == "/api/sync":
+                return self.send(200, sync_status())
             if u.path == "/api/live":
                 return self.send(200, live_status())
             if u.path == "/api/version":
@@ -1371,6 +1673,53 @@ class Handler(BaseHTTPRequestHandler):
             if m:
                 play_stop(m.group(1))
                 return self.send(200, {"ok": True})
+            if p == "/api/sync/save":
+                SYNC["source"] = sync_source(body.get("source"))
+                base = str(body.get("base_url") or "").rstrip("/")
+                if not re.match(r"^https?://[^/\s]+$", base):
+                    raise ValueError("The app address must look like http://192.168.1.20:8765")
+                folder = allowed_path(body.get("folder") or str(DL.folder / "Streaming library"), DL.folder)
+                folder.mkdir(parents=True, exist_ok=True)
+                SYNC.update(enabled=True, base_url=base, folder=str(folder),
+                            movie_cats=[str(x) for x in body.get("movie_cats") or []][:2000],
+                            series_cats=[str(x) for x in body.get("series_cats") or []][:2000],
+                            all_movies=bool(body.get("all_movies")), all_series=bool(body.get("all_series")),
+                            every_hours=max(1, min(168, int(body.get("every_hours") or 12))))
+                save_sync()
+                threading.Thread(target=run_library_sync, daemon=True).start()
+                time.sleep(0.2)
+                return self.send(200, sync_status())
+            if p == "/api/sync/run":
+                if not SYNC.get("source"):
+                    raise ValueError("Library sync isn't set up")
+                threading.Thread(target=run_library_sync, daemon=True).start()
+                time.sleep(0.2)
+                return self.send(200, sync_status())
+            if p == "/api/sync/stop":
+                SYNC["enabled"] = False
+                if body.get("remove_files"):
+                    try:
+                        files = json.loads(SYNC_MANIFEST.read_text())
+                    except Exception:
+                        files = []
+                    root = Path(SYNC.get("folder") or "/nonexistent")
+                    for f in files:
+                        fp = Path(f)
+                        if fp.suffix in (".strm", ".nfo") and root in fp.parents and fp.exists():
+                            fp.unlink()
+                    for d in sorted({str(Path(f).parent) for f in files}, key=len, reverse=True):
+                        dp = Path(d)
+                        while dp != root and root in dp.parents:
+                            try:
+                                dp.rmdir()
+                            except OSError:
+                                break
+                            dp = dp.parent
+                    SYNC_MANIFEST.unlink(missing_ok=True) if SYNC_MANIFEST.exists() else None
+                SYNC["source"] = None
+                save_sync()
+                SYNC_STATE.update(state="idle", phase="", error="")
+                return self.send(200, sync_status())
             if p == "/api/live/save":
                 live_save(body.get("source"), body.get("channels"), body.get("tuners"))
                 return self.send(200, live_status())
@@ -1494,6 +1843,8 @@ def main():
         a.port = srv.server_address[1]
     DL.restore()
     threading.Thread(target=epg_refresher, daemon=True).start()
+    if not ANDROID:
+        threading.Thread(target=sync_scheduler, daemon=True).start()
     url = f"http://{'127.0.0.1' if a.host in ('0.0.0.0', '') else a.host}:{a.port}"
     if a.host in ("0.0.0.0", "", "::"):
         print(f"IPTV Library running on port {a.port} - open http://<this-device-ip>:{a.port} on any device on your network")
@@ -1639,6 +1990,11 @@ video::cue{background:rgba(0,0,0,.72);font-size:1.05em}
 .addr{display:flex;gap:8px;align-items:center}.addr code{flex:1;min-width:0;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:9px 11px;font-size:13px;overflow:auto;white-space:nowrap}
 .setup .note{color:var(--mute);font-size:13px;margin:0}.setup .warn{color:var(--acc2);font-size:13px;margin:0}
 .note-c{color:var(--mute);font-size:12px;line-height:1.4}.note-c b{color:var(--acc2)}
+.catbox{border:1px solid var(--line);border-radius:10px;background:var(--bg);max-height:220px;overflow:auto;padding:6px}
+.catbox label{display:flex;gap:10px;align-items:center;margin:0;padding:6px 8px;border-radius:7px;color:var(--text);font-size:14px;cursor:pointer}
+.catbox label:hover{background:var(--panel2)}.catbox input{width:18px;height:18px;accent-color:var(--acc);flex:none;margin:0}
+.catbox label span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.catbox small{color:var(--mute)}
+.syncgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}
 .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:var(--acc);color:#1a1205;padding:9px 16px;border-radius:8px;font-weight:600;z-index:20}
 @media (max-width:760px){
   #app{grid-template-columns:1fr;grid-template-rows:auto auto 1fr}
@@ -1686,6 +2042,7 @@ video::cue{background:rgba(0,0,0,.72);font-size:1.05em}
     <select id="sort"><option value="name">A – Z</option><option value="added">Recently added</option><option value="rating">Top rated</option></select>
     <div class="grow"></div>
     <div class="acct" id="acct"></div>
+    <button id="syncBtn" title="Library sync: put your provider's catalogue in Jellyfin" style="white-space:nowrap">🔄 Sync</button>
     <button id="dlBtn">⬇ Downloads<span id="dlBadge" class="hidden"></span></button>
     <button id="logout">Log out</button>
   </header>
@@ -2435,6 +2792,81 @@ async function showLiveSetup(){
 }
 $('#liveSetup').onclick = showLiveSetup;
 
+/* ---------- library sync (Jellyfin .strm) ---------- */
+function syncText(st){
+  const x = st.state || {};
+  if (x.state === 'running') return `Syncing: ${x.phase}… ${(x.done || 0).toLocaleString()} of ${(x.total || 0).toLocaleString()} titles`;
+  if (x.state === 'failed') return 'Last sync failed: ' + (x.error || 'unknown error');
+  if (x.state === 'done' || st.last_run) return `Last synced ${ago(x.finished || st.last_run)}` + (x.state === 'done'
+    ? ` · ${(x.movies || 0).toLocaleString()} movies, ${(x.shows || 0).toLocaleString()} shows (${(x.episodes || 0).toLocaleString()} episodes) · ${(x.added || 0).toLocaleString()} new or changed, ${(x.removed || 0).toLocaleString()} removed` : '');
+  return 'Not synced yet';
+}
+async function showSync(){
+  const m = overlay('<div class="setup"><h2>🔄 Library sync</h2><p class="note">Loading categories…</p></div>');
+  let st, mv, sr;
+  try {
+    st = await api('/api/sync', {});
+    for (const t of ['movies', 'series']) if (!S.cache[t]) S.cache[t] = await fetchTab(t);
+    mv = S.cache.movies; sr = S.cache.series;
+  } catch(e) { m.querySelector('.setup').innerHTML = `<h2>🔄 Library sync</h2><p class="warn">${esc(e.message)}</p>`; return; }
+  const counts = items => items.reduce((a, i) => (a[i.cat] = (a[i.cat] || 0) + 1, a), {});
+  const box = (id, cats, n, picked, all) => `<label class="chk" style="margin:0"><input type="checkbox" id="${id}All"${all ? ' checked' : ''}> All categories (${Object.values(n).reduce((a, b) => a + b, 0).toLocaleString()})</label>
+    <input placeholder="Filter categories…" data-filter="${id}" style="padding:7px 10px">
+    <div class="catbox" id="${id}">${cats.filter(c => n[c.id]).map(c => `<label data-name="${esc(c.name.toLowerCase())}"><input type="checkbox" value="${esc(c.id)}"${picked.includes(String(c.id)) ? ' checked' : ''}${all ? ' disabled' : ''}>
+      <span>${esc(c.name)}</span><small>${n[c.id]}</small></label>`).join('')}</div>`;
+  const base = st.base_url || location.origin, local = /^(localhost|127\.|\[::1\])/.test(location.hostname);
+  let lib = st.folder;
+  if (!lib) { try { const d = await api('/api/downloads', {}); lib = d.folder.replace(/[\\/]+$/, '') + '/Streaming library'; } catch(e) { lib = ''; } }
+  m.querySelector('.setup').innerHTML = `<h2>🔄 Library sync</h2>
+    <p class="note">Puts the movies and shows from the categories you pick into <b>Jellyfin</b>, without downloading them. The app writes a tiny link file (.strm) for each title, named so Jellyfin finds the right poster and details, and Jellyfin streams it from your provider when you press play. New titles are added and dropped ones removed on every sync.</p>
+    <p class="warn">Plex can't play these link files. That's a Plex limitation, so this works in Jellyfin only.</p>
+    <div class="syncgrid"><div><h3>Movies</h3>${box('syMov', mv.cats, counts(mv.items), st.movie_cats || [], st.all_movies)}</div>
+      <div><h3>TV Shows</h3>${box('sySer', sr.cats, counts(sr.items), st.series_cats || [], st.all_series)}</div></div>
+    <p class="note">Tip: TV shows take longer to sync the first time (the app asks your provider for each show's episodes, slowly so it isn't flagged), then only changed shows are checked.</p>
+    <h3>Settings</h3>
+    <label for="syFolder" style="margin:0">Folder for the link files (Jellyfin libraries point here)</label>
+    <input id="syFolder" value="${esc(lib)}">
+    <label for="syBase" style="margin:0">This app's address, as Jellyfin can reach it</label>
+    <input id="syBase" value="${esc(base)}">
+    ${local ? '<p class="warn">Use your NAS\'s network address (e.g. http://192.168.1.20:8765). Jellyfin can\'t reach "localhost" unless it runs on the same machine outside Docker.</p>' : ''}
+    <div class="row"><label for="syEvery" style="margin:0;white-space:nowrap">Sync again every</label>
+      <select id="syEvery" style="width:auto">${[6, 12, 24, 48].map(h => `<option value="${h}"${h === (st.every_hours || 12) ? ' selected' : ''}>${h} hours</option>`).join('')}</select></div>
+    <p class="note" id="syState">${esc(syncText(st))}</p>
+    <div class="actions"><button class="pri" id="sySave">${st.enabled ? 'Save & sync now' : 'Start syncing'}</button>
+      ${st.enabled ? '<button id="syRun">Sync now</button><button id="syStop">Stop syncing (keep files)</button><button id="syRemove">Stop &amp; remove from Jellyfin</button>' : ''}</div>
+    <h3>Add it to Jellyfin</h3>
+    <ol><li>Dashboard → <b>Libraries</b> → <b>Add Media Library</b> → type <b>Movies</b> → folder <code>…/Streaming library/Movies</code>.</li>
+      <li>Add another library, type <b>Shows</b> → folder <code>…/Streaming library/TV Shows</code>.</li>
+      <li>Jellyfin in Docker: mount the same NAS folder into its container and choose it there.</li>
+      <li>Tip: turn off <b>"Extract chapter images"</b> and trickplay images for these libraries, so Jellyfin doesn't open every stream while scanning.</li></ol>`;
+  const wire = id => {
+    const all = m.querySelector('#' + id + 'All'), boxes = () => m.querySelectorAll('#' + id + ' input');
+    all.onchange = () => boxes().forEach(b => b.disabled = all.checked);
+    m.querySelector(`[data-filter="${id}"]`).oninput = e => { const q = e.target.value.toLowerCase();
+      m.querySelectorAll('#' + id + ' label').forEach(l => l.classList.toggle('hidden', !!q && !l.dataset.name.includes(q))); };
+  };
+  wire('syMov'); wire('sySer');
+  const picked = id => [...m.querySelectorAll('#' + id + ' input:checked')].map(b => b.value);
+  const poll = async () => { try { const s2 = await api('/api/sync', {}); const el = m.querySelector('#syState'); if (!el) return;
+    el.textContent = syncText(s2); if (s2.state.state === 'running') setTimeout(poll, 2000); } catch(e) {} };
+  m.querySelector('#sySave').onclick = async () => {
+    const body = {source:liveSource(), base_url:m.querySelector('#syBase').value.trim(), folder:m.querySelector('#syFolder').value.trim(),
+      all_movies:m.querySelector('#syMovAll').checked, all_series:m.querySelector('#sySerAll').checked,
+      movie_cats:picked('syMov'), series_cats:picked('sySer'), every_hours:+m.querySelector('#syEvery').value};
+    if (!body.all_movies && !body.all_series && !body.movie_cats.length && !body.series_cats.length) return toast('Pick at least one category');
+    try { await post('/api/sync/save', body); toast('Syncing…'); poll(); } catch(e) { toast(e.message); }
+  };
+  const run = m.querySelector('#syRun'); if (run) run.onclick = () => post('/api/sync/run').then(() => { toast('Syncing…'); poll(); }).catch(e => toast(e.message));
+  const stopSync = async rm => {
+    if (rm && !confirm('Stop syncing and delete all the link files? These titles will disappear from Jellyfin. Your downloads are not touched.')) return;
+    try { await post('/api/sync/stop', {remove_files:rm}); toast(rm ? 'Sync stopped and link files removed' : 'Sync stopped. Link files kept'); closeOv(); } catch(e) { toast(e.message); }
+  };
+  const stop = m.querySelector('#syStop'); if (stop) stop.onclick = () => stopSync(false);
+  const rmv = m.querySelector('#syRemove'); if (rmv) rmv.onclick = () => stopSync(true);
+  if ((st.state || {}).state === 'running') poll();
+}
+$('#syncBtn').onclick = showSync;
+
 /* ---------- updates ---------- */
 let UPD = null;
 async function checkUpdate(force){
@@ -2486,7 +2918,7 @@ window.iptvBack = () => {
   if (!$('#dl').classList.contains('hidden')) { $('#dlClose').click(); return true; }
   return false;
 };
-if (window.AndroidApp) document.querySelectorAll('[data-tab="live"]').forEach(b => b.remove());   // Plex/Jellyfin tuner is a NAS feature
+if (window.AndroidApp) document.querySelectorAll('[data-tab="live"], #syncBtn').forEach(b => b.remove());   // Plex/Jellyfin tuner is a NAS feature
 $('#verBtn').onclick = showUpdate; $('#updBtn').onclick = showUpdate;
 checkUpdate(false); setInterval(() => checkUpdate(false), 6 * 3600 * 1000);
 </script></body></html>

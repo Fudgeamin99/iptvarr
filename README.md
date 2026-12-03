@@ -165,6 +165,25 @@ TV Shows/Aggretsuko (2018) {tmdb-79581}/
 - In Plex, keep **Use local assets** turned on in the library's advanced settings (it's on by default).
 - Existing files are never overwritten. Turn the extras off under **⬇ Downloads → Save posters, artwork & info files**.
 
+## Library sync: your provider's whole catalogue in Jellyfin
+
+**🔄 Sync** puts the movies and shows from the categories you pick into Jellyfin **without downloading them**. For each title
+the app writes a tiny `.strm` link file (plus an `.nfo` with the TMDB ID) in the same Plex/Jellyfin-style folders as downloads:
+
+```
+Streaming library/Movies/Heat (1995) {tmdb-949}/Heat (1995).strm
+Streaming library/TV Shows/Aggretsuko (2018) {tmdb-79581}/Season 01/Aggretsuko (2018) - S01E01 - Jumping into Society.strm
+```
+
+Jellyfin adds posters and details itself. When you press play, it asks this app, which hands it the stream from your provider.
+The sync runs again every 6–48 hours, adding new titles and removing ones your provider dropped. It only removes files it
+wrote. TV shows are fetched one by one, slowly, the first time; after that only changed shows are checked.
+
+- Add a **Movies** library for `Streaming library/Movies` and a **Shows** library for `Streaming library/TV Shows`.
+- Turn off chapter-image extraction and trickplay for these libraries, so scans don't open every stream.
+- The playback links work without the app password, and your IPTV login is saved on the NAS (`config/library_sync.json`).
+- **Plex doesn't support `.strm` files**, so this is Jellyfin-only. For Plex, download what you want to keep.
+
 ## Live TV in Plex & Jellyfin
 
 Open the **Live TV** tab, tick the channels you want (or **Tick all shown** for a whole category), and press **Save channels**.
