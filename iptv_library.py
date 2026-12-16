@@ -39,7 +39,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 REPO = os.environ.get("IPTV_REPO", "Fudgeamin99/iptvarr")   # GitHub repo the Update button checks
 UA = "Mozilla/5.0 (IPTV Library) VLC/3.0.20"
 # Many IPTV panels use self-signed / expired certificates.
@@ -1410,6 +1410,155 @@ def sync_status():
     return d
 
 
+# ---------------------------------------------------------------- Follow TV shows (auto-download new episodes)
+FOLLOW_FILE = Path(CONFIG_DIR) / "follows.json" if CONFIG_DIR else Path.home() / ".iptv_library_follows.json"
+FOLLOW_STATE = {"state": "idle", "checked": 0, "queued": 0, "error": "", "finished": 0, "current": ""}
+FOLLOW_LOCK = threading.Lock()
+
+
+def load_follows():
+    try:
+        d = json.loads(FOLLOW_FILE.read_text())
+    except Exception:
+        d = {}
+    d.setdefault("source", None)
+    d.setdefault("shows", {})                           # series_id -> {name, mode, known: [episode ids], ...}
+    d.setdefault("every_hours", 6)
+    d.setdefault("last_run", 0)
+    return d
+
+
+FOLLOWS = load_follows()
+
+
+def save_follows():
+    tmp = FOLLOW_FILE.with_name(FOLLOW_FILE.name + ".tmp")
+    tmp.write_text(json.dumps(FOLLOWS, indent=1))
+    try:
+        os.chmod(tmp, 0o600)                            # holds your IPTV login
+    except OSError:
+        pass
+    os.replace(tmp, FOLLOW_FILE)
+
+
+def first_of(v):
+    return v[0] if isinstance(v, list) and v else (v if isinstance(v, str) else "")
+
+
+def episode_items(src, raw_name, d):
+    """Turn get_series_info into download items named exactly like the page names them."""
+    info = d.get("info") or {}
+    t, y0 = clean_title(info.get("name") or raw_name)
+    y = year_of(info.get("releaseDate") or info.get("release_date")) or y0
+    tmdb = tmdb_of(info.get("tmdb"), info.get("tmdb_id"))
+    covers = {str(int(se.get("season_number") or 0)): se.get("cover_big") or se.get("cover")
+              for se in (d.get("seasons") or []) if isinstance(se, dict) and (se.get("cover_big") or se.get("cover"))}
+    show_meta = {"title": t, "year": y, "tmdb": tmdb, "plot": info.get("plot") or "", "genre": info.get("genre") or "",
+                 "rating": info.get("rating") or "", "cast": info.get("cast") or "",
+                 "released": (re.match(r"\d{4}-\d{2}-\d{2}", str(info.get("releaseDate") or info.get("release_date") or "")) or [""])[0],
+                 "poster": info.get("cover") or "", "fanart": first_of(info.get("backdrop_path"))}
+    raw = d.get("episodes") or {}
+    if isinstance(raw, list):
+        flat = [e for x in raw for e in (x if isinstance(x, list) else [x])]
+        raw = {}
+        for e in flat:
+            raw.setdefault(str(e.get("season") or 1), []).append(e)
+    q = urllib.parse.quote
+    items = []
+    for se, lst in raw.items():
+        for e in lst or []:
+            if not isinstance(e, dict) or not e.get("id"):
+                continue
+            season = int(se) if str(se).isdigit() else int(e.get("season") or 1)
+            num = int(e.get("episode_num") or 0)
+            ext = e.get("container_extension") or "mp4"
+            tag = f"S{season:02d}E{num:02d}"
+            et = str(e.get("title") or "")
+            after = re.search(r"S\d+\s*E\d+\s*[-:.]?\s*(.*)$", et, re.I)
+            et = clean_title(after.group(1) if after else et)[0]
+            good = et and not re.fullmatch(r"(Episode|Ep\.?|Épisode|Capítulo)\s*\d+", et, re.I) and et.lower() != t.lower()
+            stem = f"{t}{f' ({y})' if y else ''} - {tag}{f' - {et}' if good else ''}"
+            ei = e.get("info") if isinstance(e.get("info"), dict) else {}
+            items.append({
+                "id": str(e["id"]), "season": season, "num": num,
+                "url": f"{src['server']}/series/{q(src['user'], safe='')}/{q(src['pass'], safe='')}/{e['id']}.{ext}",
+                "title": f"{t} {tag}", "kind": "tv", "path": [lib_name(t, y, tmdb), f"Season {season:02d}", f"{stem}.{ext}"],
+                "meta": {"kind": "episode", "show": show_meta, "season": season, "episode": num, "title": et if good else f"Episode {num}",
+                         "plot": ei.get("plot") or "", "aired": (re.match(r"\d{4}-\d{2}-\d{2}", str(ei.get("releasedate") or ei.get("air_date") or "")) or [""])[0],
+                         "duration": ei.get("duration") or "", "secs": ei.get("duration_secs") or "", "thumb": ei.get("movie_image") or "",
+                         "season_poster": covers.get(str(season), "")}})
+    items.sort(key=lambda x: (x["season"], x["num"]))
+    return t, items
+
+
+def follow_check(sid, sh, src):
+    """Queue any episode of one followed show that's new (or missing, if asked). Returns how many were queued."""
+    d = xtream_api(src, "get_series_info", series_id=sid)
+    if not isinstance(d, dict):
+        raise RuntimeError("the provider didn't return this show")
+    title, items = episode_items(src, sh.get("name", ""), d)
+    known = set(sh.get("known") or [])
+    want = []
+    for it in items:
+        if it["id"] in known:
+            continue
+        dest = DL.tv.joinpath(*[clean_segment(x) for x in it["path"]])
+        if not dest.exists():
+            want.append({k: it[k] for k in ("url", "title", "kind", "path", "meta")})
+        known.add(it["id"])
+    queued = DL.add(want)["added"] if want else 0
+    sh.update(known=sorted(known), title=title, episodes=len(items), last_check=time.time(), last_error="")
+    if queued:
+        sh["last_new"], sh["last_new_count"] = time.time(), queued
+        latest = items[-1] if items else None
+        sh["latest"] = f"S{latest['season']:02d}E{latest['num']:02d}" if latest else ""
+    elif items:
+        sh["latest"] = f"S{items[-1]['season']:02d}E{items[-1]['num']:02d}"
+    return queued
+
+
+def run_follow_checks(only=None):
+    if not FOLLOW_LOCK.acquire(blocking=False):
+        return
+    try:
+        src = FOLLOWS.get("source")
+        if not src:
+            return
+        FOLLOW_STATE.update(state="running", checked=0, queued=0, error="")
+        for sid, sh in list(FOLLOWS["shows"].items()):
+            if only and sid != only:
+                continue
+            FOLLOW_STATE["current"] = sh.get("title") or sh.get("name", "")
+            try:
+                FOLLOW_STATE["queued"] += follow_check(sid, sh, src)
+            except Exception as e:  # noqa - one show failing shouldn't stop the rest
+                sh["last_error"], sh["last_check"] = str(e)[:200], time.time()
+            FOLLOW_STATE["checked"] += 1
+            save_follows()
+            time.sleep(0.5)
+        if not only:
+            FOLLOWS["last_run"] = time.time()
+        save_follows()
+        FOLLOW_STATE.update(state="done", current="", finished=time.time())
+    except Exception as e:  # noqa
+        FOLLOW_STATE.update(state="failed", error=str(e)[:300], current="")
+    finally:
+        FOLLOW_LOCK.release()
+
+
+def follow_scheduler():
+    while True:
+        time.sleep(300)
+        if FOLLOWS["shows"] and time.time() - (FOLLOWS.get("last_run") or 0) > float(FOLLOWS.get("every_hours") or 6) * 3600:
+            run_follow_checks()
+
+
+def follow_status():
+    keep = ("name", "title", "mode", "episodes", "latest", "last_check", "last_new", "last_new_count", "last_error", "added")
+    return {"every_hours": FOLLOWS["every_hours"], "last_run": FOLLOWS.get("last_run", 0), "state": FOLLOW_STATE,
+            "shows": {sid: {k: sh.get(k) for k in keep} for sid, sh in FOLLOWS["shows"].items()}}
+
+
 DL = None  # set in main()
 
 
@@ -1632,6 +1781,8 @@ class Handler(BaseHTTPRequestHandler):
                     except OSError:
                         return self.send(200, "WEBVTT\n", "text/vtt")
                 return self.play_video(sess)
+            if u.path == "/api/follow":
+                return self.send(200, follow_status())
             if u.path == "/api/sync":
                 return self.send(200, sync_status())
             if u.path == "/api/live":
@@ -1673,6 +1824,39 @@ class Handler(BaseHTTPRequestHandler):
             if m:
                 play_stop(m.group(1))
                 return self.send(200, {"ok": True})
+            if p == "/api/follow/add":
+                src = sync_source(body.get("source"))
+                if src["type"] != "xtream":
+                    raise ValueError("Following shows needs an Xtream login (server, username and password)")
+                sid = str(body.get("series_id") or "")
+                if not sid.isdigit():
+                    raise ValueError("Unknown show")
+                FOLLOWS["source"] = src
+                mode = "missing" if body.get("mode") == "missing" else "new"
+                sh = {"name": str(body.get("name") or "")[:300], "mode": mode, "added": time.time(), "known": []}
+                if mode == "new":                       # everything there today counts as seen: only later episodes download
+                    d = xtream_api(src, "get_series_info", series_id=sid)
+                    title, items = episode_items(src, sh["name"], d if isinstance(d, dict) else {})
+                    sh.update(known=[i["id"] for i in items], title=title, episodes=len(items), last_check=time.time(),
+                              latest=f"S{items[-1]['season']:02d}E{items[-1]['num']:02d}" if items else "")
+                FOLLOWS["shows"][sid] = sh
+                save_follows()
+                if mode == "missing":
+                    threading.Thread(target=run_follow_checks, kwargs={"only": sid}, daemon=True).start()
+                    time.sleep(0.3)
+                return self.send(200, follow_status())
+            if p == "/api/follow/remove":
+                FOLLOWS["shows"].pop(str(body.get("series_id")), None)
+                save_follows()
+                return self.send(200, follow_status())
+            if p == "/api/follow/settings":
+                FOLLOWS["every_hours"] = max(1, min(48, int(body.get("every_hours") or 6)))
+                save_follows()
+                return self.send(200, follow_status())
+            if p == "/api/follow/check":
+                threading.Thread(target=run_follow_checks, daemon=True).start()
+                time.sleep(0.3)
+                return self.send(200, follow_status())
             if p == "/api/sync/save":
                 SYNC["source"] = sync_source(body.get("source"))
                 base = str(body.get("base_url") or "").rstrip("/")
@@ -1845,6 +2029,7 @@ def main():
     threading.Thread(target=epg_refresher, daemon=True).start()
     if not ANDROID:
         threading.Thread(target=sync_scheduler, daemon=True).start()
+    threading.Thread(target=follow_scheduler, daemon=True).start()
     url = f"http://{'127.0.0.1' if a.host in ('0.0.0.0', '') else a.host}:{a.port}"
     if a.host in ("0.0.0.0", "", "::"):
         print(f"IPTV Library running on port {a.port} - open http://<this-device-ip>:{a.port} on any device on your network")
@@ -1995,6 +2180,12 @@ video::cue{background:rgba(0,0,0,.72);font-size:1.05em}
 .catbox label:hover{background:var(--panel2)}.catbox input{width:18px;height:18px;accent-color:var(--acc);flex:none;margin:0}
 .catbox label span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.catbox small{color:var(--mute)}
 .syncgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}
+#follows{display:flex;flex-direction:column;gap:8px;border-top:1px solid var(--line);padding-top:10px}
+.fl{display:flex;align-items:center;gap:10px;background:var(--panel2);border-radius:9px;padding:8px 10px}
+.fl div{flex:1;min-width:0}.fl b{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600}
+.fl small{color:var(--mute);display:block}.fl button{padding:5px 9px;font-size:12px}
+button.following{border-color:var(--acc);color:var(--acc)}
+header button,.tabs button{white-space:nowrap}
 .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:var(--acc);color:#1a1205;padding:9px 16px;border-radius:8px;font-weight:600;z-index:20}
 @media (max-width:760px){
   #app{grid-template-columns:1fr;grid-template-rows:auto auto 1fr}
@@ -2093,6 +2284,7 @@ video::cue{background:rgba(0,0,0,.72);font-size:1.05em}
       <div id="ffNote" class="hidden"><small>FFmpeg isn't installed, so audio and subtitle choices are off and downloads keep every track as it is.</small>
         <div class="row" style="margin-top:6px"><button id="ffInstall" class="pri">Install FFmpeg</button><small id="ffState"></small></div></div>
     </div>
+    <div id="follows"></div>
     <div class="row"><button id="dlRetry">Retry failed</button><button id="dlCancel">Cancel all</button><button id="dlClear">Clear finished</button></div>
   </div>
   <div id="dlList"></div>
@@ -2355,7 +2547,22 @@ async function openShow(it){
           `${keys.length} season${keys.length===1?'':'s'} · ${total} episodes`]})
     + `<div class="seasons"><div class="stabs">${keys.map((k,i) => `<button data-s="${esc(k)}" class="${i?'':'on'}">Season ${esc(k)}</button>`).join('')}
        ${total ? `<button class="pri" data-dl="${regDl(keys.flatMap(k => seasons[k].map(e => epDl(SH, k, e))))}">⬇ Download all ${total} episodes</button>
-                  <button data-expall>Export all (.m3u)</button>` : ''}</div><div id="eps"></div></div>`;
+                  <button data-expall>Export all (.m3u)</button>` : ''}
+       ${S.mode === 'xtream' && total ? `<button id="flw" title="Download new episodes automatically">🔔 Follow</button>` : ''}</div><div id="eps"></div></div>`;
+  const flw = m.querySelector('#flw');
+  if (flw) {
+    const paint = f => { const on = !!(f.shows || {})[String(it.id)]; flw.classList.toggle('following', on); flw.textContent = on ? '🔔 Following ✓' : '🔔 Follow'; return on; };
+    api('/api/follow', {}).then(paint).catch(() => {});
+    flw.onclick = async () => {
+      const f = await api('/api/follow', {}).catch(() => ({shows:{}}));
+      if (paint(f)) {
+        if (!confirm(`Stop following ${SH.title}? Episodes already downloaded stay where they are.`)) return;
+        try { paint(await post('/api/follow/remove', {series_id:String(it.id)})); toast('Unfollowed ' + SH.title); } catch(e) { toast(e.message); }
+        return;
+      }
+      followDialog(it.id, showName, SH.title, f.every_hours || 6, paint);
+    };
+  }
   const show = k => {
     m.querySelectorAll('[data-s]').forEach(b => b.classList.toggle('on', b.dataset.s === k));
     const eps = seasons[k] || [];
@@ -2524,7 +2731,7 @@ async function pollDl(){
   } catch(e) {}
   dlTimer = setTimeout(pollDl, active || dlOpen ? 1000 : 5000);
 }
-$('#dlBtn').onclick = () => { dlOpen = true; $('#fMovies').dataset.edited = $('#fTv').dataset.edited = ''; $('#picker').classList.add('hidden'); $('#dl').classList.remove('hidden'); pollDl(); };
+$('#dlBtn').onclick = () => { setTimeout(renderFollows, 50); dlOpen = true; $('#fMovies').dataset.edited = $('#fTv').dataset.edited = ''; $('#picker').classList.add('hidden'); $('#dl').classList.remove('hidden'); pollDl(); };
 $('#dlClose').onclick = () => { dlOpen = false; $('#dl').classList.add('hidden'); };
 $('#fMovies').oninput = () => $('#fMovies').dataset.edited = '1';
 $('#fTv').oninput = () => $('#fTv').dataset.edited = '1';
@@ -2866,6 +3073,49 @@ async function showSync(){
   if ((st.state || {}).state === 'running') poll();
 }
 $('#syncBtn').onclick = showSync;
+
+/* ---------- follow TV shows ---------- */
+function followDialog(id, rawName, title, hours, paint){
+  const o = $('#trk');
+  o.innerHTML = `<div class="modal"><button class="x" data-tclose aria-label="Close">✕</button><div class="tk">
+    <h2>🔔 Follow ${esc(title)}</h2>
+    <p class="note">The app checks your provider every ${hours} hours and downloads new episodes by itself, with Plex/Jellyfin naming,
+      artwork and your audio &amp; subtitle defaults. It keeps going while your browser is closed.</p>
+    <div class="actions"><button class="pri" data-mode="new">New episodes only</button>
+      <button data-mode="missing">New episodes + any I'm missing</button><button data-tclose>Cancel</button></div>
+    <p class="note">"Any I'm missing" also downloads earlier episodes that aren't in your TV Shows folder yet.</p></div></div>`;
+  o.classList.remove('hidden');
+  o.querySelectorAll('[data-mode]').forEach(b => b.onclick = async () => {
+    o.querySelectorAll('button').forEach(x => x.disabled = true); b.textContent = 'Following…';
+    try { const f = await post('/api/follow/add', {source:liveSource(), series_id:String(id), name:rawName, mode:b.dataset.mode});
+          paint(f); trkClose(); toast(b.dataset.mode === 'missing' ? `Following ${title}. Missing episodes are being added to Downloads` : `Following ${title}. New episodes will download automatically`); pollDl(); }
+    catch(e) { trkClose(); toast(e.message); }
+  });
+}
+let FL_TIMER = null;
+async function renderFollows(){
+  clearTimeout(FL_TIMER);
+  if (!dlOpen) return;
+  let f; try { f = await api('/api/follow', {}); } catch(e) { return; }
+  const ids = Object.keys(f.shows || {}), st = f.state || {};
+  const line = sh => [sh.latest ? 'Latest ' + sh.latest : '', sh.last_check ? 'checked ' + ago(sh.last_check) : 'not checked yet',
+    sh.last_new ? `${sh.last_new_count || 1} new ${ago(sh.last_new)}` : '', sh.last_error ? '⚠ ' + sh.last_error : ''].filter(Boolean).join(' · ');
+  $('#follows').innerHTML = `<label style="margin:0">🔔 Following: new episodes download automatically</label>`
+    + (ids.length ? ids.map(id => { const sh = f.shows[id]; return `<div class="fl"><div><b>${esc(sh.title || sh.name)}</b><small>${esc(line(sh))}</small></div>
+        <button data-unf="${esc(id)}">Unfollow</button></div>`; }).join('')
+      + `<div class="row"><label for="flEvery" style="margin:0;white-space:nowrap">Check every</label>
+          <select id="flEvery" style="width:auto">${[1, 3, 6, 12, 24].map(h => `<option value="${h}"${h === f.every_hours ? ' selected' : ''}>${h} hour${h === 1 ? '' : 's'}</option>`).join('')}</select>
+          <button id="flNow">${st.state === 'running' ? 'Checking…' : 'Check now'}</button></div>
+        <small class="note-c">${st.state === 'running' ? `Checking ${esc(st.current || '')}… (${st.checked || 0} of ${ids.length})`
+          : st.finished ? `Last check ${ago(st.finished)}: ${st.queued || 0} new episode${st.queued === 1 ? '' : 's'} queued` : ''}</small>`
+      : '<small class="note-c">Open a TV show and press 🔔 Follow to download its new episodes automatically.</small>');
+  const every = $('#flEvery'); if (every) every.onchange = () => post('/api/follow/settings', {every_hours:+every.value}).then(() => toast('Saved')).catch(e => toast(e.message));
+  const now = $('#flNow'); if (now) now.onclick = () => post('/api/follow/check').then(() => { toast('Checking followed shows…'); renderFollows(); }).catch(e => toast(e.message));
+  $('#follows').querySelectorAll('[data-unf]').forEach(b => b.onclick = async () => {
+    if (!confirm('Stop following this show? Episodes already downloaded stay where they are.')) return;
+    await post('/api/follow/remove', {series_id:b.dataset.unf}).catch(e => toast(e.message)); renderFollows(); });
+  FL_TIMER = setTimeout(renderFollows, st.state === 'running' ? 2000 : 15000);
+}
 
 /* ---------- updates ---------- */
 let UPD = null;

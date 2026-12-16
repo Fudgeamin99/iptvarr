@@ -165,6 +165,14 @@ TV Shows/Aggretsuko (2018) {tmdb-79581}/
 - In Plex, keep **Use local assets** turned on in the library's advanced settings (it's on by default).
 - Existing files are never overwritten. Turn the extras off under **⬇ Downloads → Save posters, artwork & info files**.
 
+## Follow TV shows (new episodes download automatically)
+
+Open a TV show and press **🔔 Follow**. Choose **New episodes only**, or **New episodes + any I'm missing** to also fetch earlier
+episodes that aren't in your TV Shows folder yet. The app checks your provider every 1–24 hours (6 by default) and queues anything
+new. Episodes get the same Plex/Jellyfin naming, artwork and audio/subtitle defaults as a normal download, and it all runs on the NAS,
+so your browser can be closed. **⬇ Downloads → Following** lists your shows with their latest episode, when they were last checked
+and when something new arrived, plus **Check now** and **Unfollow**. Needs an Xtream login (server, username and password).
+
 ## Library sync: your provider's whole catalogue in Jellyfin
 
 **🔄 Sync** puts the movies and shows from the categories you pick into Jellyfin **without downloading them**. For each title
