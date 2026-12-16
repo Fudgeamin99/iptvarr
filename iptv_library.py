@@ -39,7 +39,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.8.0"
+VERSION = "1.8.1"
 REPO = os.environ.get("IPTV_REPO", "Fudgeamin99/iptvarr")   # GitHub repo the Update button checks
 UA = "Mozilla/5.0 (IPTV Library) VLC/3.0.20"
 # Many IPTV panels use self-signed / expired certificates.
@@ -1559,6 +1559,40 @@ def follow_status():
             "shows": {sid: {k: sh.get(k) for k in keep} for sid, sh in FOLLOWS["shows"].items()}}
 
 
+# ---------------------------------------------------------------- Saved IPTV login (shared by every device)
+ACCOUNT_FILE = Path(CONFIG_DIR) / "account.json" if CONFIG_DIR else Path.home() / ".iptv_library_account.json"
+
+
+def load_account():
+    try:
+        return json.loads(ACCOUNT_FILE.read_text())
+    except Exception:
+        return {}
+
+
+def save_account(body):
+    if not body or not body.get("mode"):
+        ACCOUNT_FILE.unlink() if ACCOUNT_FILE.exists() else None
+        return {}
+    if body["mode"] == "xtream":
+        acc = {"mode": "xtream", "server": normalize_server(body.get("server")), "user": str(body.get("user") or ""),
+               "pass": str(body.get("pass") or "")}
+        if not acc["user"] or not acc["pass"]:
+            raise ValueError("Missing username or password")
+    elif body["mode"] == "m3u" and str(body.get("url", "")).startswith(("http://", "https://")):
+        acc = {"mode": "m3u", "url": body["url"]}
+    else:
+        raise ValueError("Unknown login type")
+    tmp = ACCOUNT_FILE.with_name(ACCOUNT_FILE.name + ".tmp")
+    tmp.write_text(json.dumps(acc))
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, ACCOUNT_FILE)
+    return acc
+
+
 DL = None  # set in main()
 
 
@@ -1781,6 +1815,8 @@ class Handler(BaseHTTPRequestHandler):
                     except OSError:
                         return self.send(200, "WEBVTT\n", "text/vtt")
                 return self.play_video(sess)
+            if u.path == "/api/account":
+                return self.send(200, load_account())
             if u.path == "/api/follow":
                 return self.send(200, follow_status())
             if u.path == "/api/sync":
@@ -1823,6 +1859,9 @@ class Handler(BaseHTTPRequestHandler):
             m = re.fullmatch(r"/api/play/([0-9a-f]{16})/stop", p)
             if m:
                 play_stop(m.group(1))
+                return self.send(200, {"ok": True})
+            if p == "/api/account":
+                save_account(body)
                 return self.send(200, {"ok": True})
             if p == "/api/follow/add":
                 src = sync_source(body.get("source"))
@@ -2211,12 +2250,12 @@ header button,.tabs button{white-space:nowrap}
       <label>Server URL</label><input id="server" placeholder="http://example-provider.com:8080" required>
       <label>Username</label><input id="user" autocomplete="username" required>
       <label>Password</label><input id="pass" type="password" autocomplete="current-password" required>
-      <label class="chk"><input type="checkbox" id="rem" checked> Remember on this computer</label>
+      <label class="chk"><input type="checkbox" id="rem" checked> Stay signed in on all my devices</label>
       <button class="pri" style="width:100%">Connect</button>
     </form>
     <form id="fm" class="hidden">
       <label>Playlist URL</label><input id="m3u" placeholder="http://provider.com/get.php?username=…&password=…&type=m3u_plus" required>
-      <label class="chk"><input type="checkbox" id="rem2" checked> Remember on this computer</label>
+      <label class="chk"><input type="checkbox" id="rem2" checked> Stay signed in on all my devices</label>
       <button class="pri" style="width:100%">Load playlist</button>
     </form>
     <div class="err" id="err"></div>
@@ -2325,7 +2364,7 @@ async function connectXtream(server, user, pass, remember){
   S.mode = 'xtream'; S.maxCons = +ui.max_connections || 0;
   const exp = ui.exp_date && +ui.exp_date ? new Date(ui.exp_date*1000).toLocaleDateString() : 'never';
   $('#acct').innerHTML = `${esc(S.user)}<br>Expires ${esc(exp)} · ${esc(ui.active_cons||0)}/${esc(ui.max_connections||'?')} streams`;
-  if (remember) store('iptv', {mode:'xtream', server:S.server, user:S.user, pass:S.pass});
+  if (remember) saveLogin({mode:'xtream', server:S.server, user:S.user, pass:S.pass});
 }
 async function connectM3u(url, remember){
   // A get.php link carries Xtream credentials - use the richer API when possible
@@ -2335,7 +2374,7 @@ async function connectM3u(url, remember){
   S.m3u = await api('/api/m3u', {url});
   S.mode = 'm3u'; S.m3uUrl = url;
   $('#acct').textContent = `Playlist · ${S.m3u.movies.length} movies · ${S.m3u.series.length} shows`;
-  if (remember) store('iptv', {mode:'m3u', url});
+  if (remember) saveLogin({mode:'m3u', url});
 }
 async function doLogin(fn){
   const btn = document.activeElement; $('#err').textContent = '';
@@ -2346,7 +2385,12 @@ async function doLogin(fn){
 }
 $('#fx').onsubmit = e => { e.preventDefault(); doLogin(() => connectXtream($('#server').value, $('#user').value, $('#pass').value, $('#rem').checked)); };
 $('#fm').onsubmit = e => { e.preventDefault(); doLogin(() => connectM3u($('#m3u').value.trim(), $('#rem2').checked)); };
-$('#logout').onclick = () => { store('iptv', null); location.reload(); };
+/* the login lives on the NAS, so every device that opens the app is already signed in */
+function saveLogin(acc){ store('iptv', null); post('/api/account', acc).catch(e => toast('Couldn\'t save your login: ' + e.message)); }
+$('#logout').onclick = async () => {
+  if (!confirm(window.AndroidApp ? 'Log out of your IPTV account in this app?' : 'Log out of your IPTV account on every device that uses this IPTV Library?')) return;
+  store('iptv', null); try { await post('/api/account', {}); } catch(e) {} location.reload();
+};
 
 /* ---------- library ---------- */
 document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => switchTab(b.dataset.tab));
@@ -2812,9 +2856,11 @@ $('#expCsv').onclick = () => {
 };
 
 /* ---------- auto login ---------- */
-if (window.AndroidApp) ['#rem', '#rem2'].forEach(id => { const l = $(id).parentNode; l.lastChild.textContent = ' Remember on this phone'; });
+if (window.AndroidApp) ['#rem', '#rem2'].forEach(id => { const l = $(id).parentNode; l.lastChild.textContent = ' Stay signed in on this phone'; });
 (async () => {
-  const saved = load('iptv'); if (!saved) return;
+  let saved = load('iptv');                       // older versions kept it in this browser: moved to the NAS on next login
+  if (!saved) { try { const a = await api('/api/account', {}); if (a && a.mode) saved = a; } catch(e) {} }
+  if (!saved) return;
   if (saved.mode === 'xtream') { $('#server').value = saved.server; $('#user').value = saved.user; $('#pass').value = saved.pass;
     doLogin(() => connectXtream(saved.server, saved.user, saved.pass, true)); }
   else if (saved.mode === 'm3u') { setMode('m'); $('#m3u').value = saved.url; doLogin(() => connectM3u(saved.url, true)); }

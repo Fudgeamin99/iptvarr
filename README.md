@@ -107,6 +107,10 @@ services:
 On first start the container installs FFmpeg (for audio and subtitle choices) and downloads the app from the latest release into `./app`, so the first start takes a minute. You don't need to build an image.
 The same file is also in the repo as [`docker-compose.yml`](docker-compose.yml) and attached to every release.
 
+**Sign in once:** your IPTV login is saved on the NAS (`config/account.json`), so every phone, laptop or TV browser that opens the
+app is already signed in. **Log out** signs out everywhere. Untick **Stay signed in on all my devices** to use a login just once.
+Because anyone who can open the app can then use your IPTV account, set `IPTV_APP_PASSWORD`.
+
 ### Settings
 
 | Environment variable | What it does |
